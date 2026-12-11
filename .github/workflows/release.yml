@@ -1,0 +1,57 @@
+name: Publish signed update
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Existing version tag
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: personal-release
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      RELEASE_TAG: ${{ inputs.version || github.ref_name }}
+      HUB_RELEASE_REPO: ${{ github.repository }}
+      SOURCE_REPO: ${{ secrets.HUB_SOURCE_REPO }}
+      SOURCE_DEPLOY_KEY: ${{ secrets.HUB_SOURCE_DEPLOY_KEY }}
+      HUB_SPARKLE_PUBLIC_KEY: ${{ vars.HUB_SPARKLE_PUBLIC_KEY }}
+      HUB_SPARKLE_PRIVATE_KEY: ${{ secrets.HUB_SPARKLE_PRIVATE_KEY }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: Fetch tagged source, build and publish
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          [[ "$RELEASE_TAG" =~ ^v(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})$ ]]
+          [[ "$SOURCE_REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]
+          root="$(mktemp -d "$RUNNER_TEMP/hub-source.XXXXXXXX")"
+          trap 'rm -rf "$root"' EXIT
+          printf '%s\n' "$SOURCE_DEPLOY_KEY" > "$root/key"
+          unset SOURCE_DEPLOY_KEY
+          printf '%s\n' 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > "$root/hosts"
+          export GIT_SSH_COMMAND="ssh -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$root/hosts -i $root/key"
+          if ! git clone --quiet --depth 1 --branch "$RELEASE_TAG" "git@github.com:$SOURCE_REPO.git" "$root/checkout" > "$root/fetch.log" 2>&1; then
+            echo "Could not fetch the tagged private revision."
+            exit 1
+          fi
+          rm "$root/key"
+          unset GIT_SSH_COMMAND
+          # Never expose private source or compiler excerpts in a public log.
+          if ! bash "$root/checkout/Scripts/publish.sh" "$RELEASE_TAG" > "$root/publish.log" 2>&1; then
+            echo "Build, signing, or publishing failed. Reproduce in the private source repository."
+            exit 1
+          fi
+          echo "Published signed arm64 update $RELEASE_TAG."
